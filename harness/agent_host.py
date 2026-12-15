@@ -34,7 +34,7 @@ HOST_SOCKETS = (Path('/run/docker.sock'), Path('/var/run/docker.sock'), Path('/r
 # All of ~/.codex: its logins and keys, provider profiles (which may carry a key), history and transcripts.
 HOME = Path.home()
 SECRETS = ('.ssh', '.aws', '.config/gcloud', '.netrc', '.git-credentials', '.config/rax', '.claude',
-           '.claude.json', '.codex', '.config/gh')
+           '.claude.json', '.codex', '.config/gh', '.omlx')
 # Codex's standalone install under ~/.codex stays readable: Codex re-runs its own binary in the sandbox.
 CODEX_INSTALL = '.codex/packages'
 # Under host memory pressure the kernel kills the agent's processes before the simulators.

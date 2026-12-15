@@ -278,3 +278,31 @@ session runs these at once:
 Physics runs on the CPU, so CPU cores bound the concurrency as much as the GPU does. On a
 small machine, lower `--formal-workers` and `--exploration-envs`. Several sessions can share
 a GPU, or use different GPUs.
+
+## macOS (Apple Silicon) and local oMLX
+
+DexJoCo sessions can also run natively on macOS Apple Silicon without NVIDIA GPUs or
+`bubblewrap`:
+
+- **Environments:** `scripts/setup_host_env.sh` and `scripts/setup_dexjoco_env.sh` use local
+  `python3.12` and `python3.11` virtual environments when `conda` is absent.
+- **Rendering:** MuJoCo uses native macOS OpenGL/GLFW offscreen rendering instead of EGL.
+  Pass `--sim-gpu 0` to `scripts/configure_auto_research.py` and `scripts/dexjoco_doctor.py`.
+- **Sandboxes:** Codex uses its built-in macOS Seatbelt sandbox, and submitted bundles run
+  under `/usr/bin/sandbox-exec` (network denied, writes confined to `output/` and `/tmp`).
+- **Local oMLX provider:** Install and start [oMLX](https://github.com/jundot/omlx), then
+  launch Codex sessions with `--profile omlx --agent-model <model-id>` (or set `OMLX_MODEL`).
+  When `omlx` is on `PATH` and no API key file is given, RAX delegates to
+  `omlx launch codex --model <model-id> -- ...`, which reads the running server's port and
+  authentication from `~/.omlx/settings.json` (kept hidden from the agent's sandboxed
+  commands). Pass `--external-perception off` to run completely offline with local oMLX only:
+
+```bash
+CONFIG=$(runtime/envs/host/bin/python scripts/configure_auto_research.py \
+    --task click_mouse --benchmark dexjoco --sim-gpu 0 \
+    --episodes 5 --formal-episodes 5 --formal-workers 1 \
+    --demonstration-context none --external-perception off \
+    --subagents 0 --exploration-envs 1)
+bash scripts/start_auto_research_agent.sh --config "$CONFIG" \
+    --profile omlx --agent-model gemma-4-31B-it-oQ4e-mtp --non-interactive
+```
