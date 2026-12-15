@@ -32,7 +32,8 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     # As the official evaluation in rgb_array mode.
-    os.environ.setdefault("MUJOCO_GL", "egl")
+    if sys.platform != "darwin":
+        os.environ.setdefault("MUJOCO_GL", "egl")
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
 

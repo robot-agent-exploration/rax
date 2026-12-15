@@ -13,6 +13,7 @@ import hashlib
 import math
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -141,7 +142,11 @@ def environment(*, home, workspace, socket, cpus, binary=None):
     """The agent CLI's environment: nothing inherited but terminal and locale basics."""
     variables = {k: os.environ[k] for k in ('TERM', 'LANG', 'LC_ALL', 'COLORTERM', 'USER', 'LOGNAME', 'TZ')
                  if k in os.environ}
-    path = [str(agent_python().parent), *([str(Path(binary).parent)] if binary else []),
+    node = shutil.which('node')
+    path = [str(agent_python().parent),
+            *([str(Path(binary).parent)] if binary else []),
+            *([str(Path(node).parent)] if node else []),
+            *(['/opt/homebrew/bin'] if sys.platform == 'darwin' else []),
             '/usr/local/bin', '/usr/bin', '/bin']
     variables.update({'HOME': str(home), 'PATH': ':'.join(dict.fromkeys(path)), SOCKET_ENV: str(socket),
                       'PYTHONPATH': str(workspace), 'PYTHONDONTWRITEBYTECODE': '1', 'PIP_NO_INDEX': '1',
@@ -151,6 +156,8 @@ def environment(*, home, workspace, socket, cpus, binary=None):
 
 def deprioritize():
     """preexec_fn for agent processes; inherited by everything the agent starts."""
+    if not Path('/proc/self/oom_score_adj').exists():
+        return
     with open('/proc/self/oom_score_adj', 'w') as stream:
         stream.write(str(OOM_SCORE_ADJ))
 
@@ -159,24 +166,100 @@ def start(command, *, cwd, env, interactive=False, **streams):
     """Start the agent CLI under supervise() (this file, run isolated from the workspace's
     Python path). A non-interactive agent gets its own session."""
     wrapper = [sys.executable, '-I', str(Path(__file__).resolve()), '--', *map(str, command)]
-    return subprocess.Popen(wrapper, cwd=cwd, env=env, preexec_fn=deprioritize,
-                            start_new_session=not interactive, **streams)
+    kwargs = {'cwd': cwd, 'env': env, 'start_new_session': not interactive, **streams}
+    if Path('/proc/self/oom_score_adj').exists():
+        kwargs['preexec_fn'] = deprioritize
+    return subprocess.Popen(wrapper, **kwargs)
 
 
 PR_SET_CHILD_SUBREAPER = 36
 
 
+def _darwin_lib():
+    return ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+
+
+class _DarwinBsdInfo(ctypes.Structure):
+    _fields_ = [
+        ('pbi_flags', ctypes.c_uint32), ('pbi_status', ctypes.c_uint32),
+        ('pbi_xstatus', ctypes.c_uint32), ('pbi_pid', ctypes.c_uint32),
+        ('pbi_ppid', ctypes.c_uint32), ('pbi_uid', ctypes.c_uint32),
+        ('pbi_gid', ctypes.c_uint32), ('pbi_ruid', ctypes.c_uint32),
+        ('pbi_rgid', ctypes.c_uint32), ('pbi_svuid', ctypes.c_uint32),
+        ('pbi_svgid', ctypes.c_uint32), ('rfu_1', ctypes.c_uint32),
+        ('pbi_comm', ctypes.c_char * 16), ('pbi_name', ctypes.c_char * 32),
+        ('pbi_nfiles', ctypes.c_uint32), ('pbi_pgid', ctypes.c_uint32),
+        ('pbi_pjobc', ctypes.c_uint32), ('e_tdev', ctypes.c_uint32),
+        ('e_tpgid', ctypes.c_uint32), ('pbi_nice', ctypes.c_int32),
+        ('pbi_start_tvsec', ctypes.c_uint64), ('pbi_start_tvusec', ctypes.c_uint64),
+    ]
+
+
+def _darwin_bsd_info(pid):
+    info = _DarwinBsdInfo()
+    size = _darwin_lib().proc_pidinfo(int(pid), 3, 0, ctypes.byref(info), ctypes.sizeof(info))
+    if size <= 0:
+        raise ProcessLookupError(f'No process {pid}')
+    return info
+
+
+def _darwin_all_pids():
+    lib = _darwin_lib()
+    buf = (ctypes.c_int32 * 8192)()
+    nbytes = lib.proc_listpids(1, 0, buf, ctypes.sizeof(buf))
+    return [buf[i] for i in range(max(0, nbytes // 4)) if buf[i] > 0]
+
+
+def process_args(pid):
+    """Command-line argument bytes of `pid`."""
+    if sys.platform != 'darwin':
+        return Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+    lib = _darwin_lib()
+    mib = (ctypes.c_int * 3)(1, 49, int(pid))
+    size = ctypes.c_size_t(0)
+    if lib.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value <= 4:
+        raise ProcessLookupError(f'No process {pid}')
+    buf = ctypes.create_string_buffer(size.value + 256)
+    actual = ctypes.c_size_t(len(buf))
+    if lib.sysctl(mib, 3, buf, ctypes.byref(actual), None, 0) != 0 or actual.value <= 4:
+        raise ProcessLookupError(f'No process {pid}')
+    raw = buf.raw[:actual.value]
+    argc = int.from_bytes(raw[:4], 'little')
+    rest = raw[4:]
+    end_exec = rest.find(b'\x00')
+    if end_exec < 0:
+        return []
+    pos = end_exec
+    while pos < len(rest) and rest[pos] == 0:
+        pos += 1
+    return rest[pos:].split(b'\x00')[:argc]
+
+
+def _ps_tree():
+    """Return {ppid: [pid, ...]} via libproc on macOS."""
+    children = {}
+    for pid in _darwin_all_pids():
+        with suppress(OSError):
+            info = _darwin_bsd_info(pid)
+            children.setdefault(info.pbi_ppid, []).append(pid)
+    return children
+
+
 def supervise(command):
     """Run the agent CLI and, once it exits, end everything it left running. This process
-    adopts the CLI's orphaned descendants (a child subreaper), so a background command that
-    outlived the CLI is still found. Returns the CLI's exit status."""
-    if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0):
+    adopts the CLI's orphaned descendants (a child subreaper on Linux, process group on macOS),
+    so a background command that outlived the CLI is still found. Returns the CLI's exit status."""
+    darwin = sys.platform == 'darwin'
+    if not darwin and ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0):
         raise OSError(ctypes.get_errno(), 'Cannot adopt the agent CLI\'s processes')
-    child = subprocess.Popen(command)
+    child = subprocess.Popen(command, start_new_session=darwin)
     for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, lambda number, _: child.send_signal(number))
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # A terminal's Ctrl-C is the CLI's own.
     returncode = child.wait()
+    if darwin:
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(child.pid, signal.SIGKILL)
     for _ in range(200):
         left = descendants(os.getpid())
         if not left:
@@ -196,6 +279,16 @@ def supervise(command):
 
 def descendants(pid):
     """Every live process below `pid` (the CLI's sandboxed commands included)."""
+    if sys.platform == 'darwin':
+        tree = _ps_tree()
+        found, frontier = [], [pid]
+        while frontier:
+            parent = frontier.pop()
+            for child in tree.get(parent, ()):
+                if child not in found:
+                    found.append(child)
+                    frontier.append(child)
+        return found
     found, frontier = [], [pid]
     while frontier:
         parent = frontier.pop()
@@ -231,6 +324,9 @@ def signal_tree(pid, number):
 
 def start_time(pid):
     """The kernel's start time of `pid`, which tells it apart from a later process reusing the id."""
+    if sys.platform == 'darwin':
+        info = _darwin_bsd_info(pid)
+        return int(info.pbi_start_tvsec) * 1_000_000 + int(info.pbi_start_tvusec)
     stat = Path(f'/proc/{pid}/stat').read_text()
     return int(stat[stat.rindex(')')+2:].split()[19])
 
@@ -251,6 +347,11 @@ def recorded(path):
 
 def stopped(pid):
     """True once the kernel has stopped `pid` (or it is gone)."""
+    if sys.platform == 'darwin':
+        try:
+            return _darwin_bsd_info(pid).pbi_status in (4, 5)
+        except OSError:
+            return True
     try:
         stat = Path(f'/proc/{pid}/stat').read_text()
     except OSError:

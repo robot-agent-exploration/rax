@@ -124,7 +124,15 @@ def main():
     while True:
         data = json.loads((args.directory / 'formal-report.json').read_text())
         lifecycle = json.loads((args.directory / 'agent-lifecycle.json').read_text())
-        alive = Path(f"/proc/{int(lifecycle['pid'])}").exists()
+        pid = int(lifecycle['pid'])
+        if Path(f"/proc/{pid}").exists():
+            alive = True
+        else:
+            try:
+                os.kill(pid, 0)
+                alive = True
+            except OSError:
+                alive = False
         write_report(args.directory, data, owner_alive=alive)
         if not args.watch or data['status'] != 'running' or not alive:
             break

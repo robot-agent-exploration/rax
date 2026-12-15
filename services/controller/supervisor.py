@@ -9,6 +9,7 @@ from pathlib import Path
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -100,7 +101,11 @@ def stage_limit(limits, stage, startup_seconds):
 def _orphaned_worker(root, pid):
     """Whether ``pid`` is a live formal worker of this session (a reused pid or a zombie is not)."""
     try:
-        args = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+        if sys.platform == 'darwin':
+            from harness.agent_host import process_args
+            args = process_args(pid)
+        else:
+            args = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
     except OSError:
         return False
     return (b'services.controller.formal_worker' in args or b'services.agent_formal.worker' in args) \

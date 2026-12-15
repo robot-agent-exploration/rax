@@ -11,6 +11,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from contextlib import suppress
@@ -45,22 +46,25 @@ def egl_device_index(sim_gpu) -> str:
 
 
 def simulator_environment(sim_gpu, base=None) -> dict[str, str]:
-    """Environment for the simulator subprocess: headless EGL rendering on the simulator GPU."""
+    """Environment for the simulator subprocess: headless EGL rendering on Linux, native OpenGL on macOS."""
     env = dict(os.environ if base is None else base)
     for name in ("PYTHONHOME", "CONDA_PREFIX", "RAX_AGENT_TRIAL_ID", "PYOPENGL_PLATFORM"):
         env.pop(name, None)
     env.update({
-        "CUDA_VISIBLE_DEVICES": str(sim_gpu),
-        "MUJOCO_GL": "egl",
-        "PYOPENGL_PLATFORM": "egl",
-        "MUJOCO_EGL_DEVICE_ID": egl_device_index(sim_gpu),
         "PYTHONPATH": str(project_root()),
         "PYTHONUNBUFFERED": "1",
         "XDG_RUNTIME_DIR": str(runtime_root() / "xdg-runtime"),
         "DEXJOCO_SOURCE": str(Path(os.environ.get("DEXJOCO_SOURCE") or project_root() / "DexJoCo").resolve()),
     })
-    if Path("/usr/share/glvnd/egl_vendor.d/10_nvidia.json").is_file():
-        env.setdefault("__EGL_VENDOR_LIBRARY_FILENAMES", "/usr/share/glvnd/egl_vendor.d/10_nvidia.json")
+    if sys.platform != "darwin":
+        env.update({
+            "CUDA_VISIBLE_DEVICES": str(sim_gpu),
+            "MUJOCO_GL": "egl",
+            "PYOPENGL_PLATFORM": "egl",
+            "MUJOCO_EGL_DEVICE_ID": egl_device_index(sim_gpu),
+        })
+        if Path("/usr/share/glvnd/egl_vendor.d/10_nvidia.json").is_file():
+            env.setdefault("__EGL_VENDOR_LIBRARY_FILENAMES", "/usr/share/glvnd/egl_vendor.d/10_nvidia.json")
     return env
 
 

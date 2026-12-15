@@ -23,7 +23,8 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--output", help="owning output root; identifies the process for cleanup")
     args = parser.parse_args(argv)
-    os.environ.setdefault("MUJOCO_GL", "egl")
+    if sys.platform != "darwin":
+        os.environ.setdefault("MUJOCO_GL", "egl")
     from services.dexjoco.preview_session import PreviewSession
     from services.simulator.rpc import serve
 

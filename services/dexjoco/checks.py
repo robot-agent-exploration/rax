@@ -115,7 +115,8 @@ def main(argv=None):
     parser.add_argument("--describe", action="store_true", help="print robot facts only")
     parser.add_argument("--characterize", action="store_true", help="print the control response only")
     args = parser.parse_args(argv)
-    os.environ.setdefault("MUJOCO_GL", "egl")
+    if sys.platform != "darwin":
+        os.environ.setdefault("MUJOCO_GL", "egl")
     if args.characterize:
         print(json.dumps(characterize(args.task, args.seed)), flush=True)
         return
