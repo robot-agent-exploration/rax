@@ -70,6 +70,13 @@ def alive(directory, lifecycle):
     pid = lifecycle.get('pid')
     if type(pid) is not int or pid <= 1 or lifecycle.get('finished_at'):
         return False
+    if platform.system() == 'Darwin':
+        from harness.agent_host import process_args
+        try:
+            args = process_args(pid)
+            return b'harness.codex_cli.auto_research' in args and names(args, directory/'operator-input.json')
+        except OSError:
+            return False
     try:
         args = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
         cwd = os.readlink(f'/proc/{pid}/cwd')  # A launcher may name its config relative to it.
@@ -83,6 +90,9 @@ def stop(directory, *, is_alive=alive):
     lifecycle = lifecycle_of(directory)
     if not is_alive(directory, lifecycle):
         raise ValueError('No matching live launcher; nothing was signaled')
+    if platform.system() == 'Darwin':
+        os.kill(lifecycle['pid'], signal.SIGTERM)
+        return {'run_id': directory.name, 'status': 'stop requested; waiting for cleanup'}
     # Pin process identity before rechecking; never signal a recycled PID, and never fall
     # back to a racy numeric-PID kill.
     open_pid, send = pidfd_calls()

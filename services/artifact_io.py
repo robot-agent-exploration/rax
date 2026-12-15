@@ -23,15 +23,38 @@ def write_artifacts(directory: Path, files: dict[str, bytes]) -> None:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open("/", flags)
     try:
-        for index, component in enumerate(directory.parts[1:], start=1):
+        parts = directory.parts[1:]
+        index = 0
+        while index < len(parts):
+            component = parts[index]
             try:
                 os.mkdir(component, mode=0o700, dir_fd=fd)
             except FileExistsError:
-                if index == len(directory.parts) - 1:
+                if index == len(parts) - 1:
                     raise
-            child = os.open(component, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
+            except PermissionError:
+                pass
+            try:
+                child = os.open(component, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                index += 1
+            except PermissionError:
+                if os.name != "posix" or not Path(os.path.join("/", *parts[:index + 1])).exists():
+                    raise
+                opened = None
+                for probe in range(index + 1, len(parts)):
+                    prefix = os.path.join("/", *parts[:probe + 1])
+                    try:
+                        opened = os.open(prefix, flags)
+                        os.close(fd)
+                        fd = opened
+                        index = probe + 1
+                        break
+                    except PermissionError:
+                        continue
+                if opened is None:
+                    raise
         for name, data in files.items():
             output = os.open(
                 name,

@@ -110,7 +110,8 @@ def main(argv=None):
     parser.add_argument("--camera", required=True, help="evaluation base camera video to take keyframes from")
     parser.add_argument("--extend-steps", type=int, default=40)
     args = parser.parse_args(argv)
-    os.environ.setdefault("MUJOCO_GL", "egl")
+    if sys.platform != "darwin":
+        os.environ.setdefault("MUJOCO_GL", "egl")
     from services.dexjoco import tasks as T
 
     dim = T.state_dim(args.task)

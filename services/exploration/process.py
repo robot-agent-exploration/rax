@@ -2,9 +2,14 @@
 import os
 from pathlib import Path
 import signal
+import subprocess
+import sys
 
 
 def identity(pid):
+    if sys.platform == 'darwin':
+        from harness.agent_host import start_time
+        return {'pid': pid, 'start_ticks': str(start_time(pid))}
     stat = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
     return {'pid': pid, 'start_ticks': stat[19]}
 
@@ -24,6 +29,11 @@ def terminate(record, calls=None):
     system calls on a libc without the pidfd wrappers (older than glibc 2.36)."""
     if not alive(record):
         raise ValueError('No matching live process; nothing was signaled')
+    if sys.platform == 'darwin' and calls is None:
+        if not alive(record):
+            raise ValueError('Process exited; nothing was signaled')
+        os.kill(record['pid'], signal.SIGTERM)
+        return
     from harness.session_control import pidfd_calls
     pin, send = calls or pidfd_calls()
     fd = pin(record['pid'])

@@ -183,7 +183,8 @@ def main():
     parser.add_argument('--parent-pid', type=int, required=True)
     args = parser.parse_args()
     # Stop, with normal cleanup, if the parent supervisor dies without terminating us.
-    ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    if sys.platform == 'linux':
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
     if os.getppid() != args.parent_pid:
         raise SystemExit('Parent supervisor exited before the worker started')
     def stop(*_):

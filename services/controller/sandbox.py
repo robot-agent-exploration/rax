@@ -100,13 +100,72 @@ class BundleSandbox:
         self.limits = limits
         self.execution_seconds = 0.0
 
+    def _prepare_direct_layout(self, bundle, *, layout, writable, sdk, frames=None,
+                               workspace_path='code/controller'):
+        """Stage an isolated layout directory on hosts without bubblewrap (e.g. macOS)."""
+        project = layout / project_directory(workspace_path)
+        shutil.rmtree(project, ignore_errors=True)
+        shutil.copytree(bundle, project)
+        runtime_dst = layout / 'api/runtime.py'
+        runtime_dst.unlink(missing_ok=True)
+        shutil.copy2(sdk, runtime_dst)
+        runtime_dst.chmod(0o444)
+        output_dst = layout / 'output'
+        if output_dst.is_dir() and not output_dst.is_symlink():
+            output_dst.rmdir()
+        elif output_dst.is_symlink():
+            output_dst.unlink()
+        output_dst.symlink_to(writable, target_is_directory=True)
+        if frames is not None:
+            frames_dst = layout / frame_path(frames)
+            if frames_dst.is_dir() and not frames_dst.is_symlink():
+                frames_dst.rmdir()
+            elif frames_dst.is_symlink():
+                frames_dst.unlink()
+            frames_dst.symlink_to(frames, target_is_directory=True)
+        return project
+
+    def _variables(self, workspace, project):
+        environment = python_environment()
+        return {'HOME': str(workspace), 'PATH': f'{environment}/bin:/usr/bin:/bin',
+                'PYTHONPATH': f'{workspace}:{project}', 'PYTHONDONTWRITEBYTECODE': '1',
+                'PYTHONNOUSERSITE': '1', 'PIP_NO_INDEX': '1', 'HF_HUB_OFFLINE': '1',
+                'WANDB_MODE': 'disabled', 'LANG': 'C.UTF-8', **thread_variables(self.limits.cpus)}
+
+    def _seatbelt_profile(self, writable):
+        """macOS Seatbelt profile: no network, writes confined to `writable` and /tmp, secrets denied."""
+        def quote(path):
+            return json.dumps(str(Path(path).resolve()))
+        from harness.agent_host import host_secrets
+        denied_reads = ' '.join(f'(subpath {quote(p)})' for p in host_secrets() if p.exists())
+        rules = [
+            '(version 1)',
+            '(allow default)',
+            '(deny network*)',
+            '(deny file-write*)',
+            f'(allow file-write* (subpath {quote(writable)}) (subpath "/private/tmp") '
+            f'(subpath "/tmp") (literal "/dev/null"))',
+        ]
+        if denied_reads:
+            rules.append(f'(deny file-read* {denied_reads})')
+        return '\n'.join(rules)
+
     def command(self, bundle, mode, entrypoint, *, workspace, layout, writable, sdk, frames=None,
                 workspace_path='code/controller'):
         """The bundle's Python at the agent's own workspace path: a read-only scaffold with
         the bundle at its project path, the runtime API, and a writable output directory."""
+        environment = python_environment()
+        if sys.platform == 'darwin' and not shutil.which('bwrap'):
+            project = self._prepare_direct_layout(
+                bundle, layout=layout, writable=writable, sdk=sdk, frames=frames, workspace_path=workspace_path)
+            python_cmd = [str(environment/'bin/python'), '-u', str(layout/'api/runtime.py'), mode,
+                          str(project), entrypoint]
+            seatbelt = shutil.which('sandbox-exec') or ('/usr/bin/sandbox-exec' if Path('/usr/bin/sandbox-exec').is_file() else None)
+            if seatbelt:
+                return [seatbelt, '-p', self._seatbelt_profile(writable), *python_cmd]
+            return python_cmd
         workspace = Path(workspace)
         project = workspace/project_directory(workspace_path)
-        environment = python_environment()
         command = ['bwrap', '--unshare-all', '--die-with-parent', '--new-session', '--cap-drop', 'ALL']
         for path in SYSTEM:
             if os.path.isdir(path):
@@ -125,10 +184,7 @@ class BundleSandbox:
                     '--ro-bind', str(sdk), str(workspace/'api/runtime.py')]
         if frames is not None:
             command += ['--ro-bind', str(frames), str(workspace/frame_path(frames))]
-        variables = {'HOME': str(workspace), 'PATH': f'{environment}/bin:/usr/bin:/bin',
-                     'PYTHONPATH': f'{workspace}:{project}', 'PYTHONDONTWRITEBYTECODE': '1',
-                     'PYTHONNOUSERSITE': '1', 'PIP_NO_INDEX': '1', 'HF_HUB_OFFLINE': '1',
-                     'WANDB_MODE': 'disabled', 'LANG': 'C.UTF-8', **thread_variables(self.limits.cpus)}
+        variables = self._variables(workspace, project)
         command += ['--chdir', str(workspace), '--clearenv']
         for name, value in variables.items():
             command += ['--setenv', name, value]
@@ -137,14 +193,17 @@ class BundleSandbox:
 
     def limit(self):
         """preexec_fn: the sandbox's memory, file and core limits (inherited by everything in it)."""
-        memory = self.limits.memory_mb*1024*1024
-        resource.setrlimit(resource.RLIMIT_DATA, (memory, memory))
+        if sys.platform != 'darwin':
+            memory = self.limits.memory_mb*1024*1024
+            resource.setrlimit(resource.RLIMIT_DATA, (memory, memory))
         resource.setrlimit(resource.RLIMIT_FSIZE, (self.limits.artifact_bytes, self.limits.artifact_bytes))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        resource.setrlimit(resource.RLIMIT_NOFILE, (OPEN_FILES, OPEN_FILES))
+        soft_nofile, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target_nofile = OPEN_FILES if hard_nofile == resource.RLIM_INFINITY else min(OPEN_FILES, hard_nofile)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target_nofile, hard_nofile if sys.platform == 'darwin' else target_nofile))
 
     def preflight(self):
-        if not shutil.which('bwrap'):
+        if sys.platform != 'darwin' and not shutil.which('bwrap'):
             raise RuntimeError('bubblewrap (bwrap) is required to run bundles')
         if not (python_environment()/'bin/python').is_file():
             raise RuntimeError(f'No Python in {python_environment()}')
@@ -191,11 +250,15 @@ class BundleSandbox:
                 raise ExecutionDeadline()
             with deadline(remaining):
                 execution_started = time.monotonic()
+                popen_kwargs = {'stdin': subprocess.PIPE, 'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE,
+                                'start_new_session': True, 'preexec_fn': self.limit}
+                if sys.platform == 'darwin' and not shutil.which('bwrap'):
+                    popen_kwargs['cwd'] = str(layout)
+                    popen_kwargs['env'] = self._variables(layout, layout / project)
                 process = subprocess.Popen(self.command(bundle, mode, entrypoint, workspace=workspace, layout=layout,
                                                         writable=writable, sdk=sdk, frames=frames,
                                                         workspace_path=workspace_path),
-                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                           start_new_session=True, preexec_fn=self.limit)
+                                           **popen_kwargs)
                 selector = selectors.DefaultSelector()
                 selector.register(process.stdout, selectors.EVENT_READ, "mcp")
                 selector.register(process.stderr, selectors.EVENT_READ, "log")

@@ -42,6 +42,30 @@ def users(directory):
     """PIDs of processes whose command line names the session directory or a path inside it."""
     found = []
     target = Path(directory).resolve()
+    if not Path('/proc').is_dir():
+        from harness.agent_host import _darwin_all_pids, process_args
+        for pid in _darwin_all_pids():
+            if pid == os.getpid():
+                continue
+            try:
+                args = process_args(pid)
+            except OSError:
+                continue
+            for arg in args:
+                text = os.fsdecode(arg)
+                for part in (text, *text.split('=')[1:]):
+                    if part.startswith('/') or part.startswith('runtime/'):
+                        try:
+                            path = Path(part).resolve()
+                        except (OSError, RuntimeError):
+                            continue
+                        if path == target or target in path.parents:
+                            found.append(pid)
+                            break
+                else:
+                    continue
+                break
+        return found
     for entry in Path('/proc').iterdir():
         if not entry.name.isdigit() or int(entry.name) == os.getpid():
             continue

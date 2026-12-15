@@ -51,10 +51,33 @@ def directory_fd(path: Path):
     path = Path(os.path.abspath(path))
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for part in path.parts[1:]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = child
+        parts = path.parts[1:]
+        index = 0
+        while index < len(parts):
+            part = parts[index]
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                index += 1
+            except PermissionError:
+                # macOS Seatbelt denies O_RDONLY on top-level ancestors like /Users or /private;
+                # jump to the deepest openable prefix below `path` and walk all remaining parts.
+                if os.name != "posix" or not Path(os.path.join("/", *parts[:index + 1])).exists():
+                    raise
+                opened = None
+                for probe in range(index + 1, len(parts)):
+                    prefix = os.path.join("/", *parts[:probe + 1])
+                    try:
+                        opened = os.open(prefix, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                        os.close(fd)
+                        fd = opened
+                        index = probe + 1
+                        break
+                    except PermissionError:
+                        continue
+                if opened is None:
+                    raise
         yield fd
     finally:
         os.close(fd)

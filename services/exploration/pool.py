@@ -107,6 +107,18 @@ class Worker:
 def terminate_simulators(root):
     from services.exploration.process import identity, terminate
     prefix = str(Path(root).resolve()).encode() + b'/'
+    if not Path('/proc').is_dir():
+        from harness.agent_host import _darwin_all_pids, process_args
+        for pid in _darwin_all_pids():
+            try:
+                record = identity(pid)
+                args = process_args(pid)
+                if (any(module.encode() in args for module in SIMULATOR_MODULES)
+                        and any(arg.startswith(prefix) for arg in args)):
+                    terminate(record)
+            except (OSError, ValueError):
+                pass
+        return
     for entry in Path('/proc').iterdir():
         if not entry.name.isdigit():
             continue

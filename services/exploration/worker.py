@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import sys
 from types import SimpleNamespace
 import uuid
 
@@ -160,7 +161,8 @@ def main():
     def stop(*_):
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, stop)
-    ctypes.CDLL(None).prctl(1, signal.SIGTERM)
+    if sys.platform == 'linux':
+        ctypes.CDLL(None).prctl(1, signal.SIGTERM)
     if os.getppid() != parent:
         return
     worker = None

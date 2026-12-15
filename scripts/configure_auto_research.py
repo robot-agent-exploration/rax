@@ -114,11 +114,15 @@ def main():
         parser.error('--recording-gib must be at least 1')
     apply_benchmark(parser, args)
     episode_seconds = benchmark_named(args.benchmark).task_timeouts(args.task)['episode_seconds']
-    devices = subprocess.check_output(['nvidia-smi', '--query-gpu=index,uuid', '--format=csv,noheader'], text=True)
-    mapping = {}
-    for line in devices.splitlines():
-        index, identifier = map(str.strip, line.split(','))
-        mapping[index] = mapping[identifier] = identifier
+    if sys.platform == 'darwin':
+        mac_gpu = 'GPU-00000000-0000-0000-0000-000000000000'
+        mapping = {args.sim_gpu: mac_gpu, '0': mac_gpu, mac_gpu: mac_gpu}
+    else:
+        devices = subprocess.check_output(['nvidia-smi', '--query-gpu=index,uuid', '--format=csv,noheader'], text=True)
+        mapping = {}
+        for line in devices.splitlines():
+            index, identifier = map(str.strip, line.split(','))
+            mapping[index] = mapping[identifier] = identifier
     parent = (PROJECT/'runtime').resolve()/'auto-research'
     root = parent/(time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())+'_'+uuid.uuid4().hex[:10])
     data_bytes = args.recording_gib*1024**3

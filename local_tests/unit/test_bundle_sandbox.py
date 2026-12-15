@@ -40,7 +40,8 @@ class BundleSandbox(_BundleSandbox):
 @pytest.fixture
 def sandbox_runtime(host_artifact_root):
     """A real session directory under the host's artifact root, as production creates them."""
-    if not shutil.which('bwrap'):
+    import sys
+    if sys.platform != 'darwin' and not shutil.which('bwrap'):
         pytest.skip('bubblewrap required')
     root = (Path(__file__).resolve().parents[2] / 'runtime').resolve()
     if not root.is_relative_to(host_artifact_root) or not os.access(root, os.W_OK):
