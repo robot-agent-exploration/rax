@@ -142,8 +142,10 @@ def chatgpt_login(path):
 
 
 DEFAULT_OPENROUTER_KEY = Path('.codex/secrets/openrouter_api_key')  # Under the operator's home.
+DEFAULT_OMLX_KEY = Path('.codex/secrets/omlx_api_key')
 # The default 'openrouter' profile when no provider file defines one: OpenRouter's Responses API.
 OPENROUTER_PROVIDER = {'name': 'OpenRouter', 'base_url': 'https://openrouter.ai/api/v1', 'wire_api': 'responses'}
+OMLX_PROVIDER = {'name': 'oMLX', 'base_url': 'http://127.0.0.1:8000/v1', 'wire_api': 'responses'}
 
 
 def openrouter_key_file(path=None):
@@ -161,7 +163,13 @@ def openrouter_endpoint(name, provider):
     return name == 'openrouter' or urlsplit(str(provider.get('base_url', ''))).hostname == 'openrouter.ai'
 
 
-def provider_login(provider_home, profile, key_file=None):
+def omlx_endpoint(name, provider):
+    """Whether a Codex provider profile targets a local oMLX server."""
+    host = urlsplit(str(provider.get('base_url', ''))).hostname
+    return name == 'omlx' or (host in ('127.0.0.1', 'localhost', '::1') and name == 'omlx')
+
+
+def provider_login(provider_home, profile, key_file=None, *, model_override=None, base_url_override=None):
     """The session's login from an operator provider profile (<provider-home>/<profile>.config.toml).
 
     A ChatGPT profile ([rax] chatgpt_auth) shares that login file with every session
@@ -182,35 +190,74 @@ def provider_login(provider_home, profile, key_file=None):
                     data.setdefault(key, {}).update(value)
                 else:
                     data[key] = value
-    model = harness_settings.get('model') or data.get('model') or MODEL
+    if profile == 'omlx':
+        model = model_override or harness_settings.get('model') or data.get('model') or os.environ.get('OMLX_MODEL')
+        if not model:
+            raise ValueError('The omlx profile needs --agent-model, OMLX_MODEL, or [rax] model')
+    else:
+        model = model_override or harness_settings.get('model') or data.get('model') or MODEL
     login = {'profile': profile}
     if harness_settings.get('chatgpt_auth'):
         auth = (provider_home/harness_settings['chatgpt_auth']).resolve()
         chatgpt_login(auth)
         login['chatgpt_auth'] = str(auth)
         model = model.removeprefix('openai/')  # ChatGPT names models without a vendor prefix.
+    elif profile == 'omlx' and not harness_settings.get('key_file') and key_file is None and not os.environ.get('OMLX_API_KEY'):
+        omlx = shutil.which('omlx') or ('/opt/homebrew/bin/omlx' if Path('/opt/homebrew/bin/omlx').is_file() else None)
+        if not omlx:
+            raise ValueError('The omlx profile needs `omlx` on PATH, --agent-key-file, '
+                             '~/.codex/secrets/omlx_api_key, or OMLX_API_KEY')
+        login['omlx_launcher'] = str(Path(omlx).resolve())
+        if base_url_override:
+            parsed = urlsplit(base_url_override)
+            if parsed.hostname:
+                login['omlx_host'] = parsed.hostname
+            if parsed.port:
+                login['omlx_port'] = parsed.port
     else:
         name = data.get('model_provider')
         provider = dict((data.get('model_providers') or {}).get(name) or {})
         if not provider and profile == 'openrouter':
             name, provider = 'openrouter', dict(OPENROUTER_PROVIDER)
+        elif not provider and profile == 'omlx':
+            name, provider = 'omlx', dict(OMLX_PROVIDER)
+        if base_url_override:
+            provider['base_url'] = base_url_override.rstrip('/')
         if not provider:
             raise ValueError(f'Provider profile {profile!r} needs model_provider and its [model_providers.<name>] '
                              f'table in {provider_home/"config.toml"} or {provider_home/(profile+".config.toml")}')
         if provider.get('wire_api', 'responses') != 'responses':
             raise ValueError(f'Provider profile {profile!r} names no Responses provider')
+        key_env = None
         if harness_settings.get('key_file'):
             key_file = provider_home/harness_settings['key_file']
+        elif omlx_endpoint(name, provider):
+            default_omlx = Path.home()/DEFAULT_OMLX_KEY
+            if key_file is None and default_omlx.is_file():
+                key_file = default_omlx
+            if key_file is None and os.environ.get('OMLX_API_KEY'):
+                key_env = 'OMLX_API_KEY'
+            elif key_file is None:
+                raise ValueError('The omlx profile needs --agent-key-file, ~/.codex/secrets/omlx_api_key, '
+                                 'or OMLX_API_KEY')
         elif not openrouter_endpoint(name, provider):
             raise ValueError(f'Provider profile {profile!r} needs its own key file ([rax] key_file); '
                              'the OpenRouter key is sent only to OpenRouter')
         elif not key_file:
             raise ValueError('The OpenRouter profile needs a key file: --key-file or '
                              '~/.codex/secrets/openrouter_api_key')
-        load_key(key_file)  # Fail before provisioning.
+        if key_env:
+            if not os.environ.get(key_env, '').strip():
+                raise ValueError(f'Environment variable {key_env} is empty')
+        else:
+            load_key(key_file)  # Fail before provisioning.
         for field in ('auth', 'env_key', 'env_key_instructions', 'experimental_bearer_token'):
             provider.pop(field, None)
-        login.update(provider=provider, key_file=str(Path(key_file).resolve()))
+        login['provider'] = provider
+        if key_env:
+            login['key_env'] = key_env
+        else:
+            login['key_file'] = str(Path(key_file).resolve())
         if harness_settings.get('native_models'):
             model = model.removeprefix('openai/')  # OpenAI's own API names models without one.
     if not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}', model):
@@ -222,14 +269,15 @@ def provider_login(provider_home, profile, key_file=None):
     return login
 
 
-def deploy(config, *, provider_home, profile='openrouter', key_file=None, codex=None):
+def deploy(config, *, provider_home, profile='openrouter', key_file=None, codex=None,
+           model=None, base_url=None):
     """Prepare a new session workspace without starting a model or simulator."""
     codex = codex_binary(codex)
     root = config.root
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     if (root/'state.json').exists() or (root/'agent-workspace').exists():
         raise FileExistsError('Use a fresh auto-research trial root')
-    login = provider_login(provider_home, profile, key_file)
+    login = provider_login(provider_home, profile, key_file, model_override=model, base_url_override=base_url)
     prepared = prepare_workspace(config, 'codex-home')
     persist(root/LOGIN_FILE, login)
     deployed = {'workspace': prepared['workspace'], 'codex_home': prepared['home'], 'codex': codex,
@@ -335,6 +383,12 @@ def check_login(deployed):
     try:
         if login.get('chatgpt_auth'):
             chatgpt_login(login['chatgpt_auth'])
+        elif login.get('omlx_launcher'):
+            if not Path(login['omlx_launcher']).is_file():
+                raise ValueError(f"oMLX binary not found: {login['omlx_launcher']}")
+        elif login.get('key_env'):
+            if not os.environ.get(login['key_env'], '').strip():
+                raise ValueError(f"Missing environment variable {login['key_env']}")
         else:
             load_key(login['key_file'])
     except (OSError, ValueError, KeyError) as exc:
@@ -344,9 +398,18 @@ def check_login(deployed):
 
 def agent_command(config, deployed, *, prompt, interactive=False, json_output=False):
     """The native Codex command line for one run of the agent."""
-    command = [deployed['codex'], '--cd', deployed['workspace'],
-               # One-call configuration overrides (session compaction); never permissions.
-               *deployed.get('codex_overrides', ())]
+    login = json.loads(Path(deployed['login']).read_text())
+    if login.get('omlx_launcher'):
+        command = [login['omlx_launcher'], 'launch', 'codex', '--model', login['model']]
+        if login.get('omlx_host'):
+            command += ['--host', str(login['omlx_host'])]
+        if login.get('omlx_port'):
+            command += ['--port', str(login['omlx_port'])]
+        command += ['--', '--cd', deployed['workspace'], *deployed.get('codex_overrides', ())]
+    else:
+        command = [deployed['codex'], '--cd', deployed['workspace'],
+                   # One-call configuration overrides (session compaction); never permissions.
+                   *deployed.get('codex_overrides', ())]
     if not interactive:
         command += ['exec']
         if deployed.get('resume_session'):
@@ -366,11 +429,18 @@ def agent_environment(config, deployed, socket):
     """Codex's process environment: its session home, the robot socket and the agent's
     Python; a key-based login's key for Codex itself."""
     workspace = Path(deployed['workspace']).resolve()
-    environment = agent_host.environment(home=workspace, workspace=workspace, socket=socket,
-                                         cpus=config.training.cpus, binary=deployed['codex'])
-    environment['CODEX_HOME'] = str(Path(deployed['codex_home']).resolve())
     login = json.loads(deployed['login'].read_text())
-    if login.get('key_file'):
+    home = Path.home() if login.get('omlx_launcher') else workspace
+    codex_path = shutil.which('codex') or deployed['codex']
+    environment = agent_host.environment(home=home, workspace=workspace, socket=socket,
+                                         cpus=config.training.cpus, binary=codex_path)
+    environment['CODEX_HOME'] = str(Path(deployed['codex_home']).resolve())
+    if login.get('omlx_launcher'):
+        environment['NO_PROXY'] = '127.0.0.1,localhost'
+        environment['no_proxy'] = '127.0.0.1,localhost'
+    if login.get('key_env'):
+        environment[KEY_VARIABLE] = os.environ[login['key_env']].strip()
+    elif login.get('key_file'):
         environment[KEY_VARIABLE] = load_key(login['key_file'])
     return environment
 
@@ -716,7 +786,8 @@ def main():
     if not args.profile:
         chosen = args.provider_home/'experiment-profile'
         args.profile = chosen.read_text().strip() if chosen.is_file() else 'openrouter'
-    args.key_file = openrouter_key_file(args.key_file)
+    gemini_key_file = openrouter_key_file(args.key_file) if args.profile == 'openrouter' or args.key_file else None
+    args.key_file = args.key_file or (openrouter_key_file(None) if args.profile == 'openrouter' else None)
     config = Configuration.from_dict(json.loads(args.config.read_text()))
     from services.controller.config import with_task_timeouts
     config = with_task_timeouts(config)
@@ -789,7 +860,9 @@ def main():
                 deployed = claude.deploy(config, provider=provider, model=args.claude_model, key_file=key_file,
                                         base_url=args.claude_base_url)
             else:
-                deployed = deploy(config, provider_home=args.provider_home, profile=args.profile, key_file=args.key_file)
+                deployed = deploy(config, provider_home=args.provider_home, profile=args.profile,
+                                  key_file=args.agent_key_file or args.key_file,
+                                  codex=args.agent_binary, model=args.agent_model, base_url=args.agent_base_url)
             if args.prepare_only:
                 print(json.dumps({k: str(v) for k, v in deployed.items()}, indent=2))
                 lifecycle['status'] = 'prepared-only'
@@ -842,21 +915,21 @@ def main():
                                             else deployed.get('agent_error')),
                         lifecycle=lifecycle, save=lambda: persist(record, lifecycle))
                 if config.agent_cli not in ('codex', 'claude'):
-                    returncode = external_cli.launch(config, deployed, gemini_key_file=args.key_file, prompt=prompt,
+                    returncode = external_cli.launch(config, deployed, gemini_key_file=gemini_key_file, prompt=prompt,
                                            interactive=interactive, agent_runs=agent_runs).returncode
                 elif config.agent_cli == 'claude':
-                    returncode = claude.launch(config, deployed, gemini_key_file=args.key_file, prompt=prompt,
+                    returncode = claude.launch(config, deployed, gemini_key_file=gemini_key_file, prompt=prompt,
                                                interactive=interactive, on_wait=usage_wait,
                                                agent_runs=agent_runs).returncode
                 else:
-                    returncode = launch(config, deployed, key_file=args.key_file, prompt=prompt,
+                    returncode = launch(config, deployed, key_file=gemini_key_file, prompt=prompt,
                                         interactive=interactive, agent_runs=agent_runs).returncode
             lifecycle.update(status='exited', returncode=returncode)
             # The exploring agent has ended: freeze it, then run formal in isolation.
             lifecycle['status'] = 'formal'
             persist(record, lifecycle)
             from services.agent_formal.checkpoint import after_exploration
-            summary = after_exploration(config, deployed, gemini_key_file=args.key_file, live_copies=args.agent_formal)
+            summary = after_exploration(config, deployed, gemini_key_file=gemini_key_file, live_copies=args.agent_formal)
             lifecycle.update(status='exited', formal=summary['status'],
                              **({'agent_formal': summary['agent_formal'].get('status')}
                                 if isinstance(summary.get('agent_formal'), dict) else {}))
