@@ -37,6 +37,8 @@ def episode_score(sim, episode_id=None):
     reward = state.get('reward') or {}
     if outcome.get('status') == 'invalid_native_layout' or reward.get('unstable_native_layout'):
         return {'score': None, 'source': 'invalid_native_layout'}
+    if outcome.get('valid_for_score') is False:
+        return {'score': None, 'source': 'invalid_native_outcome'}
     score = _score(outcome.get('native_score'))
     source = 'native_outcome'
     if score is None:
