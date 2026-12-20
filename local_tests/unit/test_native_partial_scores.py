@@ -37,6 +37,21 @@ def test_missing_or_invalid_score_not_fabricated(tmp_path, bad):
     assert episode_score(snapshot(tmp_path, 1, bad))['score'] is None
 
 
+def test_invalidated_episode_is_not_a_recorded_zero(tmp_path):
+    sim = snapshot(tmp_path, 1, 0)
+    write(sim/'evaluation_outcome.json', {'native_score': None, 'complete': True,
+          'status': 'incomplete', 'valid_for_score': False, 'invalid_reason': 'episode_wall_timeout'})
+    snapshot(tmp_path, 2, 100, success=True)
+    batch = {'status': 'completed', 'episode_count': 2,
+             'episodes': [{'episode_id': 'episode1'}, {'episode_id': 'episode2'}]}
+    score = formal_scores(tmp_path, batch)
+    assert score['episodes'][0]['score'] is None
+    assert score['recorded_score_count'] == score['missing_score_count'] == 1
+    assert not score['score_complete']
+    assert score['recorded_average_score_percent'] == 100
+    assert score['average_score'] == .5
+
+
 def test_batch_retains_partial_credit_on_error_and_fixed_denominator(tmp_path):
     rows = [{'formal_episode_index': n, 'episode_id': f'episode{n}',
              'formal_outcome': 'error' if n==2 else 'success'} for n in range(1, 5)]
